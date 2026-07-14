@@ -1,0 +1,100 @@
+name: Build Windows Bootstrapper Installer
+
+# Manual trigger. Bootstrapper KHONG bundle Python/Chromium/Camoufox ->
+# job nhanh (~2-3 phut), artifact chi 5-10 MB. User chay installer se tu
+# download deps lan dau.
+#
+# Vao Actions tab -> "Build Windows Bootstrapper Installer" -> Run workflow
+# -> click Run. Sau ~2-3 phut artifact san sang download.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/build_bootstrapper.py'
+      - 'scripts/installer_bootstrap.iss'
+      - 'setup.bat'
+      - 'start.bat'
+      - '.github/workflows/build-bootstrapper.yml'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Verify Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python --version
+          python -c "import shutil, fnmatch, argparse; print('stdlib deps OK')"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed (exit $LASTEXITCODE)" }
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          Write-Host "Inno Setup installed at: $iscc"
+
+      - name: Build Bootstrapper Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/build_bootstrapper.py
+          if ($LASTEXITCODE -ne 0) { throw "build_bootstrapper.py failed (exit $LASTEXITCODE)" }
+
+      - name: Verify artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "dist/GSH-Bootstrapper-Setup.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Missing $exe after build"
+          }
+          $size = (Get-Item $exe).Length / 1MB
+          Write-Host ("Bootstrapper size: {0:F2} MB" -f $size)
+          # Guardrail: > 30 MB => bundle got polluted (venv/runtime leaked).
+          if ($size -gt 30) {
+            throw "Bootstrapper too large ({0:F2} MB) -- stage whitelist leaked non-source files. Check build_bootstrapper.py EXCLUDE list." -f $size
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: GSH-Bootstrapper-Setup-${{ github.sha }}
+          path: dist/GSH-Bootstrapper-Setup.exe
+          retention-days: 30
+
+      - name: Build Summary
+        shell: pwsh
+        run: |
+          $exe = "dist/GSH-Bootstrapper-Setup.exe"
+          $size = (Get-Item $exe).Length / 1MB
+          @"
+          ## Bootstrapper Build
+
+          | Item | Value |
+          |------|-------|
+          | Installer | GSH-Bootstrapper-Setup.exe |
+          | Size | $($size.ToString('F2')) MB |
+          | Bundles | Python source, setup.bat, start.bat |
+          | First-run download | ~500 MB (Python 3.13 + deps + browsers) |
+          | Subsequent launch | ~2s (start.bat fast-path) |
+
+          Download artifact -> run installer -> click Install -> setup.bat auto
+          bootstraps Python + deps, then starts web UI + opens browser.
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
